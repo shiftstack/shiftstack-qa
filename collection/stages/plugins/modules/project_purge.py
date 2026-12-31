@@ -11,6 +11,9 @@ version_added: "1.0.0"
 author: "Itay Matza"
 description:
   - Purge all resources in a specified OpenStack project.
+  - Includes Nova server groups, Manila shares/snapshots, and Octavia
+    load balancers (cascade delete) so ShiftStack cleanup / Pipeline B
+    deploy-ocp-guest does not leave those leftovers behind.
 options:
   cloud:
     description:
@@ -67,7 +70,87 @@ messages:
   returned: Always
 '''
 
+
+def _shared_file_system(conn):
+    """Return the Manila proxy (SDK naming differs across versions)."""
+    if hasattr(conn, 'shared_file_system'):
+        return conn.shared_file_system
+    if hasattr(conn, 'share'):
+        return conn.share
+    return None
+
+
+def _list_load_balancers(conn, filters):
+    if not hasattr(conn, 'load_balancer'):
+        return []
+    return conn.load_balancer.load_balancers(**filters)
+
+
+def _delete_load_balancer(conn, resource_id):
+    # Cascade removes listeners/pools/members/healthmonitors in one call.
+    conn.load_balancer.delete_load_balancer(
+        resource_id, cascade=True, ignore_missing=True)
+
+
+def _list_share_snapshots(conn, filters):
+    sfs = _shared_file_system(conn)
+    if sfs is None:
+        return []
+    if hasattr(sfs, 'share_snapshots'):
+        return sfs.share_snapshots(**filters)
+    if hasattr(sfs, 'snapshots'):
+        return sfs.snapshots(**filters)
+    return []
+
+
+def _delete_share_snapshot(conn, resource_id):
+    sfs = _shared_file_system(conn)
+    if sfs is None:
+        return
+    if hasattr(sfs, 'delete_share_snapshot'):
+        sfs.delete_share_snapshot(resource_id, ignore_missing=True)
+    elif hasattr(sfs, 'delete_snapshot'):
+        sfs.delete_snapshot(resource_id, ignore_missing=True)
+
+
+def _list_shares(conn, filters):
+    sfs = _shared_file_system(conn)
+    if sfs is None:
+        return []
+    return sfs.shares(**filters)
+
+
+def _delete_share(conn, resource_id):
+    sfs = _shared_file_system(conn)
+    if sfs is None:
+        return
+    sfs.delete_share(resource_id, ignore_missing=True)
+
+
+def _list_server_groups(conn, filters):
+    # Nova server-group list often ignores project_id; filter below.
+    return conn.compute.server_groups()
+
+
+def _delete_server_group(conn, resource_id):
+    conn.compute.delete_server_group(resource_id, ignore_missing=True)
+
+
+# Insertion order matters: Octavia/Manila before network/compute dependents;
+# server_group after servers so members are gone first.
 RESOURCE_HANDLERS = {
+    'load_balancer': {
+        'list': _list_load_balancers,
+        'delete': _delete_load_balancer,
+    },
+    'share_snapshot': {
+        'list': _list_share_snapshots,
+        'delete': _delete_share_snapshot,
+    },
+    'share': {
+        'list': _list_shares,
+        'delete': _delete_share,
+    },
     'floating_ip': {
         'list': lambda conn, filters: conn.network.ips(details=True, **filters),
         'delete': lambda conn, resource_id: conn.network.delete_ip(resource_id)
@@ -87,6 +170,10 @@ RESOURCE_HANDLERS = {
     'server': {
         'list': lambda conn, filters: conn.compute.servers(details=True, **filters),
         'delete': lambda conn, resource_id: conn.compute.delete_server(resource_id)
+    },
+    'server_group': {
+        'list': _list_server_groups,
+        'delete': _delete_server_group,
     },
     'port': {
         'list': lambda conn, filters: conn.network.ports(details=True, **filters),
@@ -173,6 +260,14 @@ class ProjectPurge(OpenStackModule):
             self.fail(
                 msg=f"Failed to purge project {project}: {str(e)}", **self.results)
 
+    def _project_owned(self, res, project_id):
+        owner = getattr(res, 'project_id', None)
+        if owner is None:
+            owner = getattr(res, 'tenant_id', None)
+        if owner is None:
+            owner = getattr(res, 'owner', None)
+        return owner == project_id
+
     def gather_resource_info(self, resource, project_id, include_external_networks):
         """
         Gather information about resources to be purged.
@@ -189,10 +284,13 @@ class ProjectPurge(OpenStackModule):
             Exception: If the specified resource type is not supported.
         """
         handler = RESOURCE_HANDLERS.get(resource)
-        if handler:
-            list_method = handler['list']
-            filters = {'project_id': project_id}
+        if not handler:
+            raise Exception(f"Unsupported resource type: {resource}")
 
+        list_method = handler['list']
+        filters = {'project_id': project_id}
+
+        try:
             # Handle specific logic for server resource
             if resource == 'server':
                 filters = {'all_projects': True}
@@ -206,13 +304,50 @@ class ProjectPurge(OpenStackModule):
             # Call the list method with the appropriate filters
             resources = list(list_method(self.conn, filters=filters))
 
-            # Additional filtering for resources without native project_id filtering
-            if resource in ['image', 'swift_container']:
-                resources = [res for res in resources if res.owner == project_id]
+            # Additional filtering for resources without reliable project filters
+            if resource in ['image', 'swift_container', 'server_group',
+                            'load_balancer', 'share', 'share_snapshot']:
+                resources = [
+                    res for res in resources
+                    if self._project_owned(res, project_id)
+                ]
 
             return resources
-        else:
-            raise Exception(f"Unsupported resource type: {resource}")
+        except Exception as e:
+            # Optional services (Manila/Octavia) or empty catalogs must not
+            # abort the rest of the purge.
+            self.log(
+                f"Skipping {resource} purge (list failed): {e}")
+            return []
+
+    def _delete_share_access_rules(self, share):
+        sfs = _shared_file_system(self.conn)
+        if sfs is None:
+            return
+        rules = []
+        try:
+            if hasattr(sfs, 'access_rules'):
+                rules = list(sfs.access_rules(share_id=share.id))
+            elif hasattr(sfs, 'share_access_rules'):
+                rules = list(sfs.share_access_rules(share_id=share.id))
+        except Exception as e:
+            self.log(
+                f"Could not list access rules for share {share.id}: {e}")
+            return
+
+        for rule in rules:
+            rule_id = getattr(rule, 'id', rule)
+            try:
+                if hasattr(sfs, 'delete_access_rule'):
+                    sfs.delete_access_rule(rule_id, ignore_missing=True)
+                elif hasattr(sfs, 'delete_share_access_rule'):
+                    sfs.delete_share_access_rule(rule_id, ignore_missing=True)
+                self.log(
+                    f"Deleted access rule {rule_id} for share {share.id}")
+            except Exception as e:
+                self.log(
+                    f"Failed to delete access rule {rule_id} for share "
+                    f"{share.id}: {e}")
 
     def delete_resource(self, resource, res):
         """
@@ -226,8 +361,11 @@ class ProjectPurge(OpenStackModule):
             Exception: If the specified resource type is not supported.
         """
         handler = RESOURCE_HANDLERS.get(resource)
-        if handler:
-            delete_method = handler['delete']
+        if not handler:
+            raise Exception(f"Unsupported resource type: {resource}")
+
+        delete_method = handler['delete']
+        try:
             if resource == 'port':
                 if res.device_owner == 'network:router_interface':
                     self.conn.network.remove_interface_from_router(
@@ -252,20 +390,21 @@ class ProjectPurge(OpenStackModule):
                     except Exception as e:
                         self.log(
                             f"Failed to detach interface {port.id} from router {res.id}: {str(e)}")
+            elif resource == 'share':
+                self._delete_share_access_rules(res)
+
             delete_method(self.conn, res.id)
             self.log(f"{resource} with ID: {res.id} deleted successfully".capitalize())
-        else:
-            raise Exception(f"Unsupported resource type: {resource}")
-
-    def log(self, msg):
-        """
-        Prints log message to system log and append to the results "messages".
-
-        Arguments:
-            msg (str): Log message.
-        """
-        self.results['messages'].append(msg)
-        self.ansible.log(msg)
+        except Exception as e:
+            # Best-effort for optional services left behind by guest tests;
+            # keep hard failures for core Nova/Neutron/Cinder/Glance resources.
+            if resource in (
+                'load_balancer', 'share', 'share_snapshot', 'server_group'
+            ):
+                self.log(
+                    f"Failed to delete {resource} {res.id}: {e}")
+                return
+            raise
 
 
 if __name__ == '__main__':
