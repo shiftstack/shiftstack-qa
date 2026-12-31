@@ -9,6 +9,9 @@
 - name: Cleanup all OpenStack resources related to the project
   when: project_info.projects | length > 0
   block:
+    # project_purge also removes Octavia LBs, Manila shares/snapshots, and
+    # Nova server groups so Pipeline B deploy-ocp-guest cleanup does not leave
+    # those leftovers for the next guest version on a warm RHOSO platform.
     - name: Purge the OpenStack project
       project_purge:
         cloud: "{{ admin_cloud }}"
